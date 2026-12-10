@@ -130,6 +130,33 @@ characteristics. Typical of our runs is something like this:
 * QDM: 1 core, 36 GB RAM, Run time ~ 1.5 days
 * rerank: 4 cores, 8 GB RAM, Run time ~ 4 days
 
+(These figures predate the rewrite of the QDM and rerank steps in C++
+and the reorganized I/O of every step; see below.)
+
+Tuning performance
+------------------
+
+* ``options(max.GB=...)`` sets roughly how much data each step holds
+  in memory at once. QDM and rerank process the domain in spatial
+  tiles of this size, so a larger value means fewer, larger tiles.
+* ``options(n.threads=...)`` sets the number of OpenMP threads used by
+  the compiled QDM and rerank code. Results are identical for any
+  number of threads, and reproducible with ``set.seed()``. CA still
+  uses the ``foreach`` parallel backend (see ``?parallelization``).
+* Files written by ClimDown are netCDF4, chunked by
+  ``nc.chunk.xy`` x ``nc.chunk.xy`` cells x ``nc.chunk.time`` days, so
+  that both whole time series of a tile of cells and whole days of the
+  domain can be read efficiently.
+* QDM and rerank need whole time series for each cell, which is slow to
+  read from files stored one day at a time. By default
+  (``options(stage.obs=TRUE)``) they first copy the gridded
+  observations into a temporary file with the chunking above. This
+  needs temporary disk space about the size of the observations for
+  the calibration period. To skip this step, rechunk the observations
+  once yourself and set ``options(stage.obs=FALSE)``, for example::
+
+      nccopy -k nc4 -c time/128,lat/32,lon/32 obs.nc obs_rechunked.nc
+
 In general, this downscaling technique is very expensive for large
 spatiotemporal domains. The more you can limit your domain, the faster
 your runtime will be. For small domains, it may be possible to run

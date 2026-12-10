@@ -163,9 +163,29 @@ tQDM <- function(o.c, m.c, m.p,
     unsplit(mhat.list, m.p.factor)
 }
 
-## Package check tools can't detect foreach's use of non-standard evaluation
-## Ensure that they skip these variable names
-utils::globalVariables(c('o.c', 'm.p'))
+## Integer codes describing how tQDM() groups the time steps, for the
+## compiled kernel: the month/season of each obs and calibration-period GCM
+## time step, the (multi-)year x month/season block of each GCM time step,
+## and the month/season of each block (matched by label, as tQDM() does).
+qdm.group.codes <- function(time.factors, mc.mask) {
+    labels <- levels(time.factors$oc)
+    mc <- rep(NA_integer_, length(mc.mask))
+    mc[mc.mask] <- match(as.character(time.factors$mc), labels)
+    list(
+        oc=as.integer(time.factors$oc),
+        mc=mc,
+        mp=as.integer(time.factors$mp),
+        mp.to.month=match(sub('^[0-9]+-', '', levels(time.factors$mp)), labels)
+    )
+}
+
+qdm.option <- function(name, varname) {
+    value <- getOption(name)[[varname]]
+    if (is.null(value)) {
+        stop(paste0("Option '", name, "' has no entry for variable '", varname, "'"))
+    }
+    value
+}
 
 #' @title High-level wrapper for Quantile Delta Mapping (QDM)
 #'
@@ -175,7 +195,14 @@ utils::globalVariables(c('o.c', 'm.p'))
 #' observations plus the GCM-based output of CI as input to the
 #' algorithm and then performs a quantile perturbation/quantile
 #' mapping bias correction. The output is written out to out.file.
-#' 
+#'
+#' @details The domain is processed in spatial tiles sized by the
+#' \code{max.GB} option, and the per-cell computation runs in compiled
+#' code using \code{n.threads} OpenMP threads (see
+#' \code{\link{options}}). Random jitter comes from per-cell streams
+#' seeded from R's RNG, so results are reproducible with
+#' \code{set.seed()} and independent of the number of threads.
+#'
 #' @param obs.file Filename of high-res gridded historical observations
 #' @param gcm.file Filename of GCM simulations interpolated to the obs.file grid
 #' @param out.file Filename to create (or overwrite) with the bias corrected outputs
@@ -200,16 +227,20 @@ utils::globalVariables(c('o.c', 'm.p'))
 #' @export
 qdm.netcdf.wrapper <- function(obs.file, gcm.file, out.file, varname='tasmax') {
     ptm <- proc.time()
+    seed <- draw.seed()
 
     cstart <- getOption('calibration.start')
     cend <- getOption('calibration.end')
+    ratio <- qdm.option('ratio', varname)
+    n.tau <- getOption('tau')[[varname]]
+    n.tau <- if (is.null(n.tau)) 0L else as.integer(n.tau)
 
     print("Opening the input files and reading metadata")
     gcm <- nc_open(gcm.file)
     obs <- nc_open(obs.file)
 
-    lat <- gcm$dim$lat$vals
-    lon <- gcm$dim$lon$vals
+    nlon <- gcm$dim$lon$len
+    nlat <- gcm$dim$lat$len
 
     gcm.time <- compute.time.stats(gcm)
     obs.time <- compute.time.stats(obs, cstart, cend)
@@ -221,83 +252,44 @@ qdm.netcdf.wrapper <- function(obs.file, gcm.file, out.file, varname='tasmax') {
                                   gcm.time$vals[gcm.obs.subset.i],
                                   gcm.time$vals,
                                   multiyear=getOption('multiyear'),
-                                  seasonal=getOption('seasonal')[[varname]],
+                                  seasonal=qdm.option('seasonal', varname),
                                   n.multiyear=getOption('multiyear.window.length'),
                                   expand.multiyear=getOption('expand.multiyear')
                                   )
+    codes <- qdm.group.codes(time.factors, gcm.obs.subset.i)
 
     cat('Creating output file', out.file, '\n')
-    dims <- gcm$var[[varname]]$dim
-    vars <- ncvar_def(varname, getOption('target.units')[varname], dims, NA)
-    out <- nc_create(out.file, vars)
+    out <- nc.create.chunked(out.file, varname, getOption('target.units')[varname],
+                             gcm$var[[varname]]$dim)
 
-    na.gcm <- rep(NA, gcm.time$n)
+    # Each cell needs its obs and GCM series, the result and some copies
+    tiles <- spatial.tiles(nlon, nlat, (obs.time$n + 3 * gcm.time$n) * 8)
+    staged <- stage.obs(obs, varname, obs.time$t0, obs.time$n, length(tiles))
 
-    # Calculate out to split up the chunks for reading.
-    # We have to read all of time and as many rows as possible
-    # The spatial domains are the same
-    chunk.size <- optimal.chunk.size((gcm.time$n + obs.time$n) * length(lat))
-    chunk.lon.indices <- chunk.indices(length(lon), chunk.size)
-    n.chunks <- length(chunk.lon.indices)
+    for (k in seq_along(tiles)) {
+        tile <- tiles[[k]]
+        print(paste0('Bias correcting ', varname, ' tile ', k, '/', length(tiles),
+                     ' (lon ', tile[['x0']], '+', tile[['nx']], ', lat ', tile[['y0']], '+', tile[['ny']], ')'))
+        o.c <- read.tile(staged$nc, varname, tile, staged$t0, obs.time$n)
+        m.p <- read.tile(gcm, varname, tile, gcm.time$t0, gcm.time$n)
 
-    # I/O loop (read, compute, write)
-    for (chunk in chunk.lon.indices) {
+        m.p <- qdm_tile_cpp(o.c, m.p, codes$oc, codes$mc, codes$mp, codes$mp.to.month,
+                            ratio=ratio,
+                            trace=getOption('trace'),
+                            jitter_factor=getOption('jitter.factor'),
+                            n_tau=n.tau,
+                            seed=seed,
+                            cell_ids=tile.cell.ids(tile, nlon),
+                            n_threads=getOption('n.threads'))
+        rm(o.c)
 
-        print(paste('Bias correcting', varname, 'longitudes', chunk['start'], '-', chunk['stop'], '/', length(lon)))
-        print(paste("Reading longitudes", chunk['start'], '-', chunk['stop'], '/', length(lon), 'from file:', obs$filename))
-        print(paste("... and reading latitudes 1 -", length(lat), '/', length(lat)))
-
-        o.c.chunk <- CD_ncvar_get(obs, start=c(chunk['start'], 1, obs.time$t0),
-                                  count=c(chunk['length'], -1, obs.time$n),
-                                  varid=varname)
-
-        print(paste("Reading longitudes", chunk['start'], '-', chunk['stop'], '/', length(lon), 'from file:', gcm$filename))
-        print(paste("... and reading latitudes 1 -", length(lat), '/', length(lat)))
-
-        m.p.chunk <- CD_ncvar_get(gcm, start=c(chunk['start'], 1, gcm.time$t0),
-                                  count=c(chunk['length'], -1, gcm.time$n),
-                                  varid=varname)
-
-        xn <- dim(o.c.chunk)[1]
-        yn <- dim(o.c.chunk)[2]
-        ij <- expand.grid(i=seq(xn), j=seq(yn))
-
-        ncells <- xn*yn
-
-        # Compute loop. Cell major. Do something to a timeseries for each cell.
-        print(paste("Computing QDM on", ncells, "cells"))
-        m.p.chunk <- foreach(o.c=split(o.c.chunk, 1:ncells),
-                             m.p=split(m.p.chunk, 1:ncells),
-                             .combine=c, .multicombine=TRUE, .inorder=TRUE,
-                             .export=c('na.gcm', 'tQDM', 'varname', 'gcm.obs.subset.i', 'time.factors', 'QDM')) %dopar% {
-
-          if(all(is.na(o.c), is.na(m.p))) {
-            na.gcm
-          } else {
-            # consider the modeled values during the observed period separately
-            # m.c <- m.p[gcm.obs.subset.i]
-            tQDM(o.c=o.c, m.c=m.p[gcm.obs.subset.i], m.p=m.p,
-                  time.factors$oc,
-                  time.factors$mc,
-                  time.factors$mp,
-                  ratio=getOption('ratio')[[varname]],
-                  trace=getOption('trace'),
-                  jitter.factor=getOption('jitter.factor'),
-                  n.tau=getOption('tau')[[varname]])
-          }
-        }
-
-        dim(m.p.chunk) <- c(gcm.time$n, xn, yn)
-        m.p.chunk <- aperm(m.p.chunk, c(2, 3, 1))
-
-        print(paste("Writing chunk", chunk['start'], '-', chunk['stop'], '/', length(lon), 'to file:', out$filename))
-        ncvar_put(nc=out, varid=varname, vals=m.p.chunk,
-                  start=c(chunk['start'], 1, 1), count=dim(m.p.chunk))
-        rm(o.c.chunk, m.p.chunk)
+        write.tile(out, varname, tile, 1, m.p)
+        rm(m.p)
         gc()
     }
 
     print("Closing up the input and output files")
+    unstage.obs(staged)
     nc_close(gcm)
     nc_close(obs)
     nc_close(out)
@@ -305,4 +297,3 @@ qdm.netcdf.wrapper <- function(obs.file, gcm.file, out.file, varname='tasmax') {
     print('Elapsed Time')
     print(proc.time() - ptm)
 }
-################################################################################

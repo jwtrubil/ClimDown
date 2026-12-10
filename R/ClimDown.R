@@ -20,6 +20,8 @@
 #' @references Werner, A. T., & Cannon, A. J. (2016). Hydrologic extremes  - an intercomparison of multiple gridded statistical downscaling methods. Hydrology and Earth System Sciences, 20(4), 1483-1508. doi: 10.5194/hess-20-1483-2016
 #' @keywords climate downscaling
 #' @import PCICt udunits2 ncdf4 fields foreach seas abind stats
+#' @importFrom Rcpp sourceCpp
+#' @useDynLib ClimDown, .registration = TRUE
 "_PACKAGE"
 
 #' @title User-configurable options
@@ -34,6 +36,23 @@
 #'     so if you have a firm RAM threshold, it's best to set this to
 #'     about 1/3 to 1/4 of what you want the high-water mark to
 #'     be. (default=1)
+#' @param n.threads Number of OpenMP threads used by the compiled QDM
+#'     and rerank kernels. Results do not depend on this value. Has
+#'     no effect if the package was built without OpenMP support.
+#'     (default=1)
+#' @param nc.chunk.xy Spatial chunk size (in both x and y) of the
+#'     netCDF4 files that ClimDown writes. Spatial tiles processed by
+#'     QDM and rerank are aligned to this size. (default=32)
+#' @param nc.chunk.time Temporal chunk length of the netCDF4 files
+#'     that ClimDown writes. Time slabs are aligned to this length.
+#'     (default=128)
+#' @param stage.obs If TRUE, QDM and rerank first copy the needed
+#'     period of the gridded observations into a temporary netCDF4 file
+#'     chunked for per-cell access, so that reading a spatial tile
+#'     over all time is fast regardless of the input file's
+#'     layout. This costs one sequential pass over the observations
+#'     plus temporary disk space; it is skipped when the domain fits
+#'     in a single tile. (default=TRUE)
 #' @param trimmed.mean Undocumented and not recommended to
 #'     change. (default=0)
 #' @param delta.days Undocumented and not recommended to
@@ -106,10 +125,19 @@ NULL
 #' If the user does not configure a parallel backend, the inner loops
 #' will simply run serially and issue a warning.
 #'
+#' The QDM and rerank steps do not use \pkg{foreach}. Their per-cell
+#' computations run in compiled code that is parallelized with OpenMP
+#' threads on a single machine, controlled by the \code{n.threads}
+#' option (see \code{\link{options}}). Random numbers in those steps
+#' come from per-cell streams derived from a seed drawn from R's RNG,
+#' so with \code{set.seed()} results are reproducible and identical
+#' for any number of threads.
+#'
 #' @examples
 #' \dontrun{
 #' library(doParallel)
 #' registerDoParallel(cores = 4)
+#' options(n.threads = 4)
 #' bccaq.netcdf.wrapper(...)
 #' stopImplicitCluster()
 #' }

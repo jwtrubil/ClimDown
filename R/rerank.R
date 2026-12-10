@@ -1,11 +1,12 @@
-reorder <- function(x,ix) {
-  rx <- sort(x)[ix]
-  return(rx)
+## Stack a list of per-time-step analogue vectors (indices or weights, each
+## of length k) into a k x nt matrix
+analogue.matrix <- function(x) {
+    k <- unique(lengths(x))
+    if (length(k) != 1) {
+        stop("Every time step must have the same number of analogues")
+    }
+    matrix(unlist(x, use.names=FALSE), nrow=k)
 }
-
-## Package check tools can't detect foreach's use of non-standard evaluation
-## Ensure that they skip these variable names
-utils::globalVariables(c('ca', 'qdm'))
 
 #' @title High-level NetCDF wrapper for Quantile Reranking
 #'
@@ -25,6 +26,16 @@ utils::globalVariables(c('ca', 'qdm'))
 #'
 #' @details All input files (save for the analogues_file) should have
 #'     the same spatial domain.
+#'
+#'     The domain is processed in spatial tiles sized by the
+#'     \code{max.GB} option. For each tile the observations are read
+#'     once, over only the time range the analogues refer to, and the
+#'     per-cell computation runs in compiled code using
+#'     \code{n.threads} OpenMP threads (see \code{\link{options}}).
+#'     Ties among the analogue values are broken at random using
+#'     per-cell streams seeded from R's RNG, so results are
+#'     reproducible with \code{set.seed()} and independent of the
+#'     number of threads.
 #'
 #' @param qdm.file The output file from the QDM script
 #' @param obs.file Filename of high-res gridded historical observations
@@ -57,95 +68,55 @@ utils::globalVariables(c('ca', 'qdm'))
 #' @export
 rerank.netcdf.wrapper <- function(qdm.file, obs.file, analogues, out.file, varname='tasmax') {
     ptm <- proc.time()
+    seed <- draw.seed()
 
     qdm.nc <- nc_open(qdm.file)
     obs.nc <- nc_open(obs.file)
 
-
     cat('Creating output file', out.file, '\n')
-    dims <- qdm.nc$var[[varname]]$dim
-    vars <- ncvar_def(varname, getOption('target.units')[varname], dims, NA)
-    out.nc <- nc_create(out.file, vars)
+    out.nc <- nc.create.chunked(out.file, varname, getOption('target.units')[varname],
+                                qdm.nc$var[[varname]]$dim)
 
     nlat <- qdm.nc$dim$lat$len
     nlon <- qdm.nc$dim$lon$len
 
     qdm.time <- compute.time.stats(qdm.nc)
-
-    n.qdm <- qdm.nc$dim$time$len
     nt <- qdm.time$n
+    month.group <- as.integer(factor(format(qdm.time$vals, '%Y-%m')))
 
-    ncells <- nlat * nlon
-    chunk.size <- optimal.chunk.size(ncells)
-    fact <- chunk.month.factor(qdm.time$vals, chunk.size)
+    # Analogues as k x nt matrices, with the indices relative to the range
+    # of observed time steps that they refer to
+    idx <- analogue.matrix(analogues$indices[seq_len(nt)])
+    w <- analogue.matrix(analogues$weights[seq_len(nt)])
+    storage.mode(idx) <- 'integer'
+    obs.range <- range(idx, na.rm=TRUE)
+    n.obs <- obs.range[2] - obs.range[1] + 1L
+    idx <- idx - obs.range[1] + 1L
 
-    # Do I/O in large chunks
-    indices <- lapply(
-        split(1:qdm.time$n, fact),
-        function(x) {c('start'=min(x), 'stop'=max(x), 'length'=length(x))}
-    )
+    # Each cell needs its obs series, its QDM series, the result and copies
+    tiles <- spatial.tiles(nlon, nlat, (n.obs + 3 * nt) * 8)
+    staged <- stage.obs(obs.nc, varname, obs.range[1], n.obs, length(tiles))
 
-    for (index in indices) {
-        i_0 <- index['start']
-        i_n <- index['stop']
-        ni <- index['length']
+    for (k in seq_along(tiles)) {
+        tile <- tiles[[k]]
+        print(paste0('Reranking tile ', k, '/', length(tiles),
+                     ' (lon ', tile[['x0']], '+', tile[['nx']], ', lat ', tile[['y0']], '+', tile[['ny']], ')'))
+        obs <- read.tile(staged$nc, varname, tile, staged$t0, n.obs)
+        qdm <- read.tile(qdm.nc, varname, tile, qdm.time$t0, nt, convert=FALSE)
 
-        print(paste("Processing steps", i_0, "-", i_n, "/", nt))
+        result <- rerank_tile_cpp(obs, idx, w, qdm, month.group,
+                                  is_pr=(varname == 'pr'),
+                                  seed=seed,
+                                  cell_ids=tile.cell.ids(tile, nlon),
+                                  n_threads=getOption('n.threads'))
+        rm(obs, qdm)
 
-        # Read all space for the time chunk
-        var.qdm <- ncvar_get(qdm.nc, varid=varname, start=c(1,1,i_0), count=c(nlon,nlat,ni))
-
-        date.sub <- qdm.time$vals[i_0:i_n]
-        month.factor <- as.factor(format(date.sub, '%Y-%m'))
-
-        print(paste("Applying analogues to timesteps", i_0, "-", i_n, "/", nt))
-        var.ca <- mapply(
-            function(ti, wi) {
-                apply.analogues.netcdf(ti, wi, obs.nc, varname)
-            },
-            analogues$indices[i_0:i_n],
-            analogues$weights[i_0:i_n]
-        )
-        var.ca <- positive_pr(var.ca, varname)
-        by.month <- rep(month.factor, each=ncells)
-
-        dqm <- foreach(
-            ca=split(var.ca, by.month),
-            qdm=split(var.qdm, by.month),
-            .multicombine=TRUE,
-            .inorder=TRUE,
-            .final=function(x) {
-                array(
-                    unsplit(x, by.month),
-                    dim=c(nlon, nlat, ni)
-                )
-            }) %dopar% {
-                ca <- jitter(ca, 0.01)
-                ndays <- length(ca) / ncells
-                by.cell <- rep(1:ncells, times=ndays)
-                ca <- split(ca, by.cell)
-                ranks <- lapply(ca, rank, ties.method='average')
-                ## Reorder the days of qdm on cell at a time
-                array(
-                    unsplit(
-                        mapply(
-                            reorder,
-                            split(qdm, by.cell),
-                            ranks,
-                            SIMPLIFY=F
-                        ),
-                        by.cell
-                    ),
-                    dim=c(nlon, nlat, ndays)
-                )
-            }
-        print(paste("Writing steps", i_0, "-", i_n, "/", nt, "to file", out.file))
-        ncvar_put(nc=out.nc, varid=varname, vals=dqm,
-                  start=c(1, 1, i_0), count=c(-1, -1, ni))
-        rm(var.qdm, var.ca, dqm)
+        write.tile(out.nc, varname, tile, 1, result)
+        rm(result)
         gc()
     }
 
+    unstage.obs(staged)
     nc_close(qdm.nc)
     nc_close(obs.nc)
     nc_close(out.nc)

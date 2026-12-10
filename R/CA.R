@@ -8,7 +8,20 @@
 # and a 3d array of obs (x, y, time)
 aggregate_obs <- function(cell.factor, obs) {
   trim <- getOption('trimmed.mean')
-  apply(obs, 3, function(x) tapply(x, cell.factor, mean, trim=trim, na.rm=TRUE))
+  if (trim != 0) {
+    return(apply(obs, 3, function(x) tapply(x, cell.factor, mean, trim=trim, na.rm=TRUE)))
+  }
+  # Plain means: sum and count the non-NA values of each coarse cell for all
+  # time steps at once (all-NA cells give NaN, as mean(numeric(0)) does)
+  x <- matrix(obs, ncol=dim(obs)[3])
+  ok <- !is.na(x)
+  x[!ok] <- 0
+  codes <- as.integer(cell.factor)
+  sums <- rowsum(x, codes, reorder=TRUE)
+  counts <- rowsum(ok + 0, codes, reorder=TRUE)
+  rv <- matrix(NaN, nlevels(cell.factor), ncol(x))
+  rv[as.integer(rownames(sums)), ] <- sums / counts
+  rv
 }
 
 # Input cell indicies mapping obs grid to GCM grid
@@ -94,6 +107,12 @@ bias.correct.dqm <- function(gcm, aggd.obs,
 
     points <- na.unmasked(aggd.obs[,,1])
 
+    # The months only depend on time, so compute them once rather than per cell
+    months.obs.h <- as.numeric(format(obs.time[ti], '%m'))
+    months.gcm.h <- as.numeric(format(gcm.time[hist.period.gcm], '%m'))
+    months.gcm.f <- as.numeric(format(gcm.time[future.period], '%m'))
+    months.gcm.p <- as.numeric(format(gcm.time[prehist.period], '%m'))
+
     rv <- array(dim=dim(gcm))
     rv[!is.na(aggd.obs[,,1])] <- t(
     mapply(function(x, y) {
@@ -103,51 +122,17 @@ bias.correct.dqm <- function(gcm, aggd.obs,
             dqm.tmp <- mnDQM(obs.h=aggd.obs[x,y, ti],
                              gcm.h=gcm[x,y, hist.period.gcm],
                              gcm.f=gcm[x,y, future.period],
-                             months.obs.h=as.numeric(format(obs.time[ti], '%m')),
-                             months.gcm.h=as.numeric(format(gcm.time[hist.period.gcm], '%m')),
-                             months.gcm.f=as.numeric(format(gcm.time[future.period], '%m')),
+                             months.obs.h=months.obs.h,
+                             months.gcm.h=months.gcm.h,
+                             months.gcm.f=months.gcm.f,
                              gcm.p=gcm[x,y, prehist.period],
-                             months.gcm.p=as.numeric(format(gcm.time[prehist.period], '%m')),
+                             months.gcm.p=months.gcm.p,
                              ratio=ratio, detrend=detrend, n.max=NULL)
             c(dqm.tmp$g.p.bc, dqm.tmp$g.h.bc, dqm.tmp$g.f.bc)
         }
     }, points[,'row'], points[,'col']))
     rv
 }
-
-# x: a vector of lat x lon x num.analogues
-# weights: a vector of length num.analogues
-apply.analogue <- function(x, weights) {
-    n.cells <- prod(dim(x)[1:2])
-    weights <- sapply(weights, rep, n.cells)
-    dim(weights) <- dim(x)
-    apply(x * weights, 1:2, sum)
-}
-
-# analog.indices: vector of time indices that correspond to the timesteps to compose together
-# weights: vector of length num.analogues corresponding to the analog indices
-# obs.nc: An open netcdf file containing gridded observations
-apply.analogues.netcdf.c <- function(analog.indices, weights, obs.nc, varid='tasmax') {
-    dims <- c(obs.nc$var[[varid]]$size[1:2],getOption('n.analogues'))
-    apply(
-        array(
-            positive_pr(
-                mapply(function(i, w) {
-                    CD_ncvar_get(nc=obs.nc, varid=varid,
-                                 start=c(1, 1, i),
-                                 count=c(-1, -1, 1)) * w
-                },
-                analog.indices, weights
-                ),
-                varid
-            ),
-            dim=dims,
-            ),
-        1:2, sum
-    )
-}
-
-apply.analogues.netcdf <- compiler::cmpfun(apply.analogues.netcdf.c)
 
 # obs.at.analogues should be a matrix (n.analogues x number of cells)
 # gcm.values should a 1d vector of gcm values for each cell at the given time step
@@ -160,24 +145,6 @@ construct.analogue.weights <- function(obs.at.analogues, gcm.values) {
     (solve(Q + ridge) %*% alib %*% as.matrix(gcm.values))[,1]
 }
 
-# times: timeseries vector of PCICt types
-# today: PCICt object, a particular day of the year (year is not important) for which
-# to compute a window around
-# delta.days: an integer describing the size of the window on either side of today
-analogue.search.space <- function(times, today,
-                                  delta.days=getOption('delta.days'),
-                                  t0=getOption('calibration.start'),
-                                  tn=getOption('calibration.end')) {
-    cal <- attr(times, 'cal')
-    dpy <- if (cal == '360') 360 else 365
-    jdays <- as.numeric(format(times, '%j'))
-    today <- as.numeric(format(today, '%j'))
-
-    distance <- abs(jdays - today)
-    in.days <- distance <= delta.days | distance >= (dpy - delta.days)
-    in.years <- times >= as.PCICt(t0, cal=cal) & times <= as.PCICt(tn, cal=cal)
-    which(in.days & in.years)
-}
 
 # FIXME: There's one remaining difference between pr and tas in the old CA code that
 # needs to be explained and implemented
@@ -201,42 +168,63 @@ analogue.search.space <- function(times, today,
 # What's the purpose of taking the square root before combining the analogues and then
 # squaring after they're combined?
 
-# gcm: a 2d vector representing a single time step of GCM valuse
-# agged.obs: a 3d vector (lat x lon x time) representing the aggregated observations
-# times: PCICt vector of time values for the aggregated obs
-# now: PCICt value of the current time step
-# returns 30 indices of the timestep for the closest analog and their corresponding weights
-find.analogues <- function(gcm, agged.obs, times, now, n.analogues=getOption('n.analogues')) {
-    # FIXME: alib is only be defined for each julian day in any year...
-    # it is 50x redundant as defined and could be precomputed
-    ti <- analogue.search.space(times, now)
-    agged.obs <- agged.obs[,,ti,drop=FALSE]
 
-    # Find the n.analogue closest observations from the library
-    # (obs years * (delta days * 2 + 1)) x cells
-    # substract the GCM at this time step from the aggregated obs *for every library time value*
-    # square that difference
-    
-    find.daily.distance <- function(day) {
-      distances <- (agged.obs[,,day] - gcm) ^2
-      sum(distances, na.rm=T)
-    }
-    diffs <- sapply(seq_along(ti), find.daily.distance)
-    
+# For each distinct julian day of the GCM time steps, the indices of the obs
+# time steps within delta.days of it (wrapping around the year) and inside
+# the calibration period: the analogue search library for that day.
+# Returns list(spaces=<list of index vectors>, which=<per GCM step, its space>)
+analogue.search.spaces <- function(obs.times, gcm.times,
+                                   delta.days=getOption('delta.days'),
+                                   t0=getOption('calibration.start'),
+                                   tn=getOption('calibration.end')) {
+    cal <- attr(obs.times, 'cal')
+    dpy <- if (cal == '360') 360 else 365
+    obs.jdays <- as.numeric(format(obs.times, '%j'))
+    in.years <- obs.times >= as.PCICt(t0, cal=cal) & obs.times <= as.PCICt(tn, cal=cal)
+    gcm.jdays <- as.numeric(format(gcm.times, '%j'))
+    days <- sort(unique(gcm.jdays))
+    spaces <- lapply(days, function(today) {
+        distance <- abs(obs.jdays - today)
+        which((distance <= delta.days | distance >= (dpy - delta.days)) & in.years)
+    })
+    list(spaces=spaces, which=match(gcm.jdays, days))
+}
+
+# Evaluate expr with R's RNG seeded by seed, then restore the caller's RNG
+# state, so that a run's random draws do not depend on which worker or in
+# which order an iteration is evaluated
+seeded.eval <- function(seed, expr) {
+    had.seed <- exists('.Random.seed', envir=globalenv(), inherits=FALSE)
+    if (had.seed) old.seed <- get('.Random.seed', envir=globalenv(), inherits=FALSE)
+    on.exit(
+        if (had.seed) assign('.Random.seed', old.seed, envir=globalenv())
+        else rm('.Random.seed', envir=globalenv())
+    )
+    set.seed(seed)
+    expr
+}
+
+# gcm: vector of GCM values (one per coarse cell) at one time step
+# lib: matrix (coarse cells x obs time steps) of aggregated observations
+# ti: the columns of lib to search (the search space for this day)
+# na.mask: coarse cells that have observations
+# returns the n closest analogues (as columns of lib) and their weights
+find.analogues <- function(gcm, lib, ti, na.mask, n.analogues=getOption('n.analogues')) {
+    # Squared distance from the GCM to every library time step
+    candidates <- lib[, ti, drop=FALSE]
+    diffs <- colSums((candidates - gcm) ^ 2, na.rm=TRUE)
+
     # Then find the 30 lowest differences
     # returns the indices for the n closest analogues
     # of this particular GCM timestep
     analogue.indices <- quickest.select(diffs, n.analogues)
 
     # Constructed analogue weights
-    na.mask <- !is.na(agged.obs[,,1])
-    obs.at.analogues <- t(matrix(agged.obs[,,analogue.indices][na.mask], ncol=n.analogues))
+    obs.at.analogues <- t(candidates[na.mask, analogue.indices, drop=FALSE])
     weights <- construct.analogue.weights(obs.at.analogues, gcm[na.mask])
 
     # Remap the search space indices to full timeseries indices
-    analogue.indices <- ti[analogue.indices]
-
-    list(analogues=analogue.indices, weights=weights)
+    list(analogues=ti[analogue.indices], weights=weights)
 }
 
 ## Package check tools can't detect foreach's use of non-standard evaluation
@@ -248,17 +236,24 @@ utils::globalVariables('i')
 # gcm.times: PCICt vector of time values for the GCM
 # obs.time: PCICt vector of time values for the aggregated obs
 find.all.analogues <- function(gcm, agged.obs, gcm.times, obs.times) {
+    seed <- draw.seed()
+    lib <- matrix(agged.obs, ncol=dim(agged.obs)[3])
+    gcm <- matrix(gcm, ncol=dim(gcm)[3])
+    na.mask <- !is.na(lib[, 1])
+    search <- analogue.search.spaces(obs.times, gcm.times)
+    n.analogues <- getOption('n.analogues')
     foreach(
         i=seq_along(gcm.times),
-        .export=c('gcm', 'agged.obs', 'obs.times', 'gcm.times'),
+        .export=c('gcm', 'lib', 'search', 'na.mask', 'n.analogues', 'seed'),
         .errorhandling='pass',
         .inorder=TRUE,
         .final=function(x) {
             split(unlist(x, recursive=F, use.names=F), c('indices', 'weights'))
         }
         ) %dopar% {
-            now <- gcm.times[i]
-            find.analogues(gcm[,,i], agged.obs, obs.times, now)
+            seeded.eval((seed + i) %% .Machine$integer.max,
+                      find.analogues(gcm[, i], lib, search$spaces[[search$which[i]]],
+                                     na.mask, n.analogues))
     }
 }
 

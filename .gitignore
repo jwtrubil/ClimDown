@@ -1,1 +1,8 @@
 *~
+bench/data/
+bench/output/
+bench/lib*/
+bench/*.log
+src/*.o
+src/*.so
+src/*.dll

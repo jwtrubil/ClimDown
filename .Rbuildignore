@@ -8,3 +8,5 @@ R/BCSD/
 paper.md
 paper.bib
 COPYING
+^bench$
+^CLAUDE\.md$

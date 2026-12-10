@@ -3,6 +3,11 @@
     cd.options <- list(
         # Computation options
         max.GB=1,
+        n.threads=1,
+        # NetCDF layout of files written by ClimDown
+        nc.chunk.xy=32,
+        nc.chunk.time=128,
+        stage.obs=TRUE,
         # CA options
         trimmed.mean=0,
         delta.days=45,
