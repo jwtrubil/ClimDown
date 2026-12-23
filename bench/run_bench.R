@@ -31,6 +31,17 @@ suppressPackageStartupMessages({
     }
 })
 
+## PCICt 0.5.5 under R >= 4.6 cannot format() a zero-length PCICt, which
+## CA's bias.correct.dqm() does when no GCM days precede the calibration
+## period. Patch that one case for this session (the same for any build).
+if (inherits(try(format(PCICt::as.PCICt('2000-01-01', cal='365')[0], '%m'), silent=TRUE),
+             'try-error')) {
+    pcict.format <- getS3method('format', 'PCICt')
+    registerS3method('format', 'PCICt',
+                     function(x, ...) if (length(x) == 0) character(0) else pcict.format(x, ...),
+                     envir=asNamespace('PCICt'))
+}
+
 dir.create(outdir, showWarnings=FALSE, recursive=TRUE)
 cal <- read.table(file.path(datadir, 'calibration.txt'), sep='=', col.names=c('k', 'v'))
 cal <- setNames(as.list(cal$v), cal$k)
